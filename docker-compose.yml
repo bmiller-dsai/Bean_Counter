@@ -1,0 +1,10 @@
+services:
+  beancounter:
+    build: .
+    container_name: beancounter
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./data:/data                       # SQLite database lives here — back up this folder
+      - /etc/localtime:/etc/localtime:ro   # use the host's timezone for shot timestamps
+    restart: unless-stopped
