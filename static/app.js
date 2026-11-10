@@ -169,7 +169,8 @@ async function renderLog() {
 
       <div class="field">
         <label>Rating</label>
-        <div class="seg" id="rating">${[1, 2, 3, 4, 5].map((n) => `<button data-v="${n}">${n}</button>`).join("")}</div>
+        <div class="seg tinted" id="rating">${[1, 2, 3, 4, 5].map((n) =>
+          `<button data-v="${n}" style="--c: var(--r${n})">${n}</button>`).join("")}</div>
       </div>
       <div class="field">
         <label>Taste <span class="muted">(optional — helps the recommendation)</span></label>

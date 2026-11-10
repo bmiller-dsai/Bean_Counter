@@ -87,6 +87,15 @@ input.prefilled { background: var(--surface-2); }
 }
 .seg button.on { background: var(--accent); color: var(--accent-text); border-color: var(--accent); font-weight: 650; }
 
+/* Color-coded segmented buttons (rating). Each button sets --c to one of these. */
+:root { --r1: #e5675a; --r2: #ec8c52; --r3: #e3c04f; --r4: #a8cc5e; --r5: #66c47c; }  /* red → green */
+.seg.tinted button {
+  color: var(--c); font-weight: 650;
+  border-color: color-mix(in srgb, var(--c) 45%, var(--border));
+  background: color-mix(in srgb, var(--c) 10%, var(--surface));
+}
+.seg.tinted button.on { background: var(--c); border-color: var(--c); color: var(--bg); }
+
 .btn {
   display: inline-flex; align-items: center; justify-content: center; gap: 6px;
   font: inherit; font-weight: 600; padding: 12px 16px; border-radius: 12px;
