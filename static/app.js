@@ -8,7 +8,9 @@ const app = { state: null, tab: "log" };
 
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => (
   { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+// num() rounds for display only. Use raw() for input values that get sent back to the server.
 const num = (x) => (x === null || x === undefined || x === "" ? "" : String(+(+x).toFixed(2)));
+const raw = (x) => (x === null || x === undefined ? "" : String(x));
 const today = () => new Date().toLocaleDateString("en-CA"); // YYYY-MM-DD, local time
 const stars = (n) => "★".repeat(n) + "☆".repeat(5 - n);
 const fmtWhen = (iso) => new Date(iso).toLocaleString([], {
@@ -48,6 +50,8 @@ function toast(msg, isError = false) {
 }
 
 function segmented(el, onChange) {
+  // Without type="button" these are submit buttons, and Enter in a form field "clicks" the first one.
+  el.querySelectorAll("button").forEach((b) => { b.type = "button"; });
   el.addEventListener("click", (e) => {
     const b = e.target.closest("button");
     if (!b) return;
@@ -70,7 +74,12 @@ async function loadState() {
 
 const views = { log: renderLog, bags: renderBags, history: renderHistory, settings: renderSettings };
 
+// Shot stopwatch interval. Module-level so any view change can stop it.
+let shotTimer = null;
+function stopShotTimer() { clearInterval(shotTimer); shotTimer = null; }
+
 function go(tab, ...args) {
+  stopShotTimer();
   app.tab = tab;
   document.querySelectorAll(".tabs button").forEach((b) =>
     b.classList.toggle("active", b.dataset.tab === tab));
@@ -85,6 +94,7 @@ document.querySelectorAll(".tabs button").forEach((b) =>
 // ---------------------------------------------------------------- log a shot
 
 async function renderLog() {
+  stopShotTimer();
   const { open_bags: bags, tastes } = await loadState();
 
   if (!bags.length) {
@@ -124,7 +134,7 @@ async function renderLog() {
       <div class="label">Recommended next shot</div>
       <div class="vals">
         <div>${num(rec.dose)}<small>g in</small></div>
-        <div>${rec.grind === null ? "—" : num(rec.grind)}<small>grind</small></div>
+        <div>${rec.grind === null ? "—" : raw(rec.grind)}<small>grind</small></div>
       </div>
       <div class="small">${esc(rec.reason)}</div>
     </div>
@@ -133,11 +143,11 @@ async function renderLog() {
       <div class="grid2">
         <div class="field">
           <label for="dose">Dose (g)</label>
-          <input id="dose" class="prefilled" type="number" inputmode="decimal" step="0.1" required value="${num(rec.dose)}">
+          <input id="dose" class="prefilled" type="number" inputmode="decimal" step="any" required value="${raw(rec.dose)}">
         </div>
         <div class="field">
           <label for="grind">Grind</label>
-          <input id="grind" class="prefilled" type="number" inputmode="decimal" step="any" required value="${num(rec.grind)}">
+          <input id="grind" class="prefilled" type="number" inputmode="decimal" step="any" required value="${raw(rec.grind)}">
         </div>
       </div>
       <div class="grid2">
@@ -195,20 +205,25 @@ async function renderLog() {
   ["dose", "yield"].forEach((id) => f(id).addEventListener("input", updateRatio));
 
   // Simple stopwatch that fills in the time field.
-  let t0 = null, tick = null;
+  let t0 = null;
+  const stopTimer = () => {
+    stopShotTimer();
+    f("time").value = ((performance.now() - t0) / 1000).toFixed(1);
+    t0 = null;
+    f("timer-wrap").classList.remove("running");
+    f("timer-btn").textContent = "⏱ Restart";
+  };
   f("timer-btn").onclick = () => {
-    if (t0 === null) {
-      t0 = performance.now();
-      f("timer-wrap").classList.add("running");
-      f("timer-btn").textContent = "■ Stop";
-      tick = setInterval(() => { f("time").value = ((performance.now() - t0) / 1000).toFixed(1); }, 100);
-    } else {
-      clearInterval(tick);
-      f("time").value = ((performance.now() - t0) / 1000).toFixed(1);
-      t0 = null;
-      f("timer-wrap").classList.remove("running");
-      f("timer-btn").textContent = "⏱ Restart";
-    }
+    if (t0 !== null) { stopTimer(); return; }
+    stopShotTimer();
+    t0 = performance.now();
+    f("timer-wrap").classList.add("running");
+    f("timer-btn").textContent = "■ Stop";
+    shotTimer = setInterval(() => {
+      const el = document.getElementById("time");
+      if (!el) { stopShotTimer(); return; }
+      el.value = ((performance.now() - t0) / 1000).toFixed(1);
+    }, 100);
   };
 
   segmented(f("rating"));
@@ -216,6 +231,7 @@ async function renderLog() {
 
   f("shot").onsubmit = async (e) => {
     e.preventDefault();
+    if (t0 !== null) stopTimer(); // saving while the timer runs: use the time at this moment
     const rating = segValue(f("rating"));
     if (!rating) { toast("Pick a rating from 1 to 5", true); return; }
     const btn = e.submitter; if (btn) btn.disabled = true;
@@ -232,7 +248,7 @@ async function renderLog() {
       } });
       store.set("bagId", bagId);
       const n = res.next;
-      toast(`Saved. Next: ${num(n.dose)}g at grind ${n.grind === null ? "—" : num(n.grind)}`);
+      toast(`Saved. Next: ${num(n.dose)}g at grind ${n.grind === null ? "—" : raw(n.grind)}`);
       renderLog();
     } catch (err) {
       toast(err.message, true);
@@ -259,6 +275,7 @@ async function shrinkImage(file, maxSide = 1800) {
 }
 
 async function renderNewBag() {
+  stopShotTimer();
   document.querySelectorAll(".tabs button").forEach((b) => b.classList.remove("active"));
   $view.innerHTML = `
     <h2>Open a bag</h2>
@@ -301,7 +318,42 @@ async function renderNewBag() {
     const v = document.getElementById("upc").value.trim();
     if (v) lookupUpc(v);
   };
-  document.getElementById("no-upc").onclick = (e) => { e.preventDefault(); showBeanForm(""); };
+  document.getElementById("no-upc").onclick = (e) => { e.preventDefault(); showBeanPicker(); };
+}
+
+// Barcode-less beans: offer the ones already entered before creating a new one.
+async function showBeanPicker() {
+  let beans, bags;
+  try {
+    [beans, bags] = await Promise.all([api("/api/beans"), api("/api/bags")]);
+  } catch (err) { toast(err.message, true); return; }
+  beans = beans.filter((b) => !b.upc);
+  if (!beans.length) { showBeanForm(""); return; }
+  const next = document.getElementById("next");
+  next.innerHTML = `
+    <div class="card">
+      <p class="small" style="margin-top:0">Beans without a barcode you've had before:</p>
+      ${beans.map((b) => `
+        <button class="btn block" type="button" data-bean="${b.id}" style="margin-bottom:8px">
+          ${esc(b.name)} <span class="muted small">${b.roaster ? esc(b.roaster) + " · " : ""}${esc(b.roast_level)}</span>
+        </button>`).join("")}
+      <hr>
+      <button class="btn primary block" type="button" id="new-bean">New beans</button>
+    </div>`;
+  next.querySelectorAll("[data-bean]").forEach((btn) => btn.onclick = () => {
+    const bean = beans.find((b) => b.id === +btn.dataset.bean);
+    showBagForm(bean, bags.filter((g) => g.bean_id === bean.id && !g.finished_on));
+  });
+  document.getElementById("new-bean").onclick = () => showBeanForm("");
+  next.scrollIntoView({ behavior: "smooth" });
+}
+
+// Disable a form's submit button while a request runs, so a double-tap can't save twice.
+async function busy(form, fn) {
+  const btn = form.querySelector('button[type="submit"]');
+  if (btn) btn.disabled = true;
+  try { await fn(); }
+  catch (err) { toast(err.message, true); if (btn) btn.disabled = false; }
 }
 
 async function lookupUpc(raw) {
@@ -323,8 +375,7 @@ function bagFields() {
         <input id="roasted" type="date"></div>
     </div>`;
 }
-const bagPayload = (bean_id) => ({
-  bean_id,
+const bagDates = () => ({
   opened_on: document.getElementById("opened").value || today(),
   roast_date: document.getElementById("roasted").value || null,
 });
@@ -354,8 +405,7 @@ function showBagForm(bean, openBags) {
   }
   document.getElementById("bag-form").onsubmit = async (e) => {
     e.preventDefault();
-    try { afterBagOpened(await api("/api/bags", { json: bagPayload(bean.id) })); }
-    catch (err) { toast(err.message, true); }
+    busy(e.target, async () => afterBagOpened(await api("/api/bags", { json: { bean_id: bean.id, ...bagDates() } })));
   };
   next.scrollIntoView({ behavior: "smooth" });
 }
@@ -390,13 +440,14 @@ function showBeanForm(upc) {
     const roast_level = segValue(roast);
     if (!roast_level) { toast("Pick a roast level", true); return; }
     const v = (id) => document.getElementById(id).value;
-    try {
-      const bean = await api("/api/beans", { json: {
+    // One request creates the bean and its bag together, so a failure can't leave a bean without a bag.
+    busy(e.target, async () => afterBagOpened(await api("/api/bags/new-bean", { json: {
+      bean: {
         upc, name: v("b-name"), roaster: v("b-roaster"), roast_level,
         origin: v("b-origin"), process: v("b-process"), notes: v("b-notes"),
-      } });
-      afterBagOpened(await api("/api/bags", { json: bagPayload(bean.id) }));
-    } catch (err) { toast(err.message, true); }
+      },
+      ...bagDates(),
+    } })));
   };
   next.scrollIntoView({ behavior: "smooth" });
   document.getElementById("b-name").focus();
@@ -469,7 +520,7 @@ async function renderHistory(bagId = null) {
             <span class="stars">${stars(s.rating)}</span>
           </div>
           <div class="small" style="margin-top:2px">
-            Grind ${num(s.grind)} · 1:${(s.yield_g / s.dose).toFixed(2)}
+            Grind ${raw(s.grind)} · 1:${(s.yield_g / s.dose).toFixed(2)}
             ${s.taste ? `<span class="tag ${esc(s.taste)}">${esc(s.taste)}</span>` : ""}
           </div>
           <div class="muted small">${bagId ? "" : esc(s.bean_name) + " · "}${fmtWhen(s.created_at)}</div>
@@ -502,19 +553,19 @@ async function renderSettings() {
       </div>
       <div class="grid2">
         <div class="field"><label for="step">One step</label>
-          <input id="step" type="number" inputmode="decimal" step="any" min="0" required value="${num(s.grind_step)}"></div>
+          <input id="step" type="number" inputmode="decimal" step="any" min="0" required value="${raw(s.grind_step)}"></div>
         <div class="field"><label for="dgrind">Starting grind <span class="muted">(opt.)</span></label>
-          <input id="dgrind" type="number" inputmode="decimal" step="any" value="${num(s.default_grind)}"></div>
+          <input id="dgrind" type="number" inputmode="decimal" step="any" value="${raw(s.default_grind)}"></div>
       </div>
       <h2>Shot targets</h2>
       <div class="grid2">
         <div class="field"><label for="tmin">Too fast under (s)</label>
-          <input id="tmin" type="number" inputmode="decimal" step="any" required value="${num(s.time_min)}"></div>
+          <input id="tmin" type="number" inputmode="decimal" step="any" required value="${raw(s.time_min)}"></div>
         <div class="field"><label for="tmax">Too slow over (s)</label>
-          <input id="tmax" type="number" inputmode="decimal" step="any" required value="${num(s.time_max)}"></div>
+          <input id="tmax" type="number" inputmode="decimal" step="any" required value="${raw(s.time_max)}"></div>
       </div>
       <div class="field"><label for="ddose">Default dose with no history (g)</label>
-        <input id="ddose" type="number" inputmode="decimal" step="0.1" required value="${num(s.default_dose)}"></div>
+        <input id="ddose" type="number" inputmode="decimal" step="any" required value="${raw(s.default_dose)}"></div>
       <button class="btn primary block" type="submit">Save settings</button>
     </form>
     <p class="muted small">Recommendations: a shot rated 4+ is repeated. Otherwise sour or fast shots go one step finer,
@@ -526,6 +577,8 @@ async function renderSettings() {
   document.getElementById("settings").onsubmit = async (e) => {
     e.preventDefault();
     const v = (id) => document.getElementById(id).value;
+    const btn = e.target.querySelector('button[type="submit"]');
+    btn.disabled = true;
     try {
       await api("/api/settings", { method: "PUT", json: {
         lower_is_finer: segValue(finer) === "1",
@@ -536,6 +589,7 @@ async function renderSettings() {
       } });
       toast("Settings saved");
     } catch (err) { toast(err.message, true); }
+    finally { btn.disabled = false; }
   };
 }
 

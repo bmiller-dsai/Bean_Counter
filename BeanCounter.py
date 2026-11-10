@@ -204,12 +204,14 @@ def recommend(conn: sqlite3.Connection, bag_id: int) -> dict:
         return {"dose": last["dose"], "grind": candidate, "source": "this_bag", "reason": reason + "."}
 
     # 2. New bag of a bean we've had before: best shot from the first 7 days of the previous bag.
+    #    "Previous" = opened before this one (same day: entered earlier), never a later bag.
     prev_bag = conn.execute(
         """SELECT b.id, b.opened_on FROM bags b
-           WHERE b.bean_id = ? AND b.id != ?
+           WHERE b.bean_id = ?
+             AND (b.opened_on < ? OR (b.opened_on = ? AND b.id < ?))
              AND EXISTS (SELECT 1 FROM shots s WHERE s.bag_id = b.id)
            ORDER BY b.opened_on DESC, b.id DESC LIMIT 1""",
-        (bag["bean_id"], bag_id),
+        (bag["bean_id"], bag["opened_on"], bag["opened_on"], bag_id),
     ).fetchone()
     if prev_bag:
         first = conn.execute(
@@ -248,8 +250,9 @@ def recommend(conn: sqlite3.Connection, bag_id: int) -> dict:
 
 # ------------------------------------------------------------------------ models
 
-RoastLevel = Literal["Light", "Medium", "Medium-Dark", "Dark"]
-Taste = Literal["Sour", "Balanced", "Bitter"]
+# Built from the tuples above so the API and the UI always accept the same values.
+RoastLevel = Literal[ROAST_LEVELS]  # type: ignore[valid-type]
+Taste = Literal[TASTES]  # type: ignore[valid-type]
 
 
 class BeanIn(BaseModel):
@@ -264,6 +267,13 @@ class BeanIn(BaseModel):
 
 class BagIn(BaseModel):
     bean_id: int
+    opened_on: date = Field(default_factory=date.today)
+    roast_date: Optional[date] = None
+
+
+class NewBeanBagIn(BaseModel):
+    """A new bean and its first bag, created together."""
+    bean: BeanIn
     opened_on: date = Field(default_factory=date.today)
     roast_date: Optional[date] = None
 
@@ -353,20 +363,33 @@ def list_beans():
         return [dict(r) for r in conn.execute("SELECT * FROM beans ORDER BY name").fetchall()]
 
 
+def insert_bean(conn: sqlite3.Connection, bean: BeanIn) -> int:
+    upc = normalize_upc(bean.upc) or None
+    try:
+        cur = conn.execute(
+            """INSERT INTO beans(upc, name, roaster, roast_level, origin, process, notes, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+            (upc, bean.name.strip(), bean.roaster.strip(), bean.roast_level,
+             bean.origin.strip(), bean.process.strip(), bean.notes.strip(), now_iso()),
+        )
+    except sqlite3.IntegrityError:
+        raise HTTPException(409, "A bean with that barcode already exists")
+    return cur.lastrowid
+
+
+def insert_bag(conn: sqlite3.Connection, bean_id: int, opened_on: date, roast_date: Optional[date]) -> int:
+    cur = conn.execute(
+        "INSERT INTO bags(bean_id, opened_on, roast_date, created_at) VALUES (?, ?, ?, ?)",
+        (bean_id, opened_on.isoformat(), roast_date.isoformat() if roast_date else None, now_iso()),
+    )
+    return cur.lastrowid
+
+
 @app.post("/api/beans")
 def create_bean(bean: BeanIn):
-    upc = normalize_upc(bean.upc) or None
     with db() as conn:
-        try:
-            cur = conn.execute(
-                """INSERT INTO beans(upc, name, roaster, roast_level, origin, process, notes, created_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-                (upc, bean.name.strip(), bean.roaster.strip(), bean.roast_level,
-                 bean.origin.strip(), bean.process.strip(), bean.notes.strip(), now_iso()),
-            )
-        except sqlite3.IntegrityError:
-            raise HTTPException(409, "A bean with that barcode already exists")
-        return dict(conn.execute("SELECT * FROM beans WHERE id = ?", (cur.lastrowid,)).fetchone())
+        bean_id = insert_bean(conn, bean)
+        return dict(conn.execute("SELECT * FROM beans WHERE id = ?", (bean_id,)).fetchone())
 
 
 @app.get("/api/bags")
@@ -382,12 +405,15 @@ def open_bag(bag: BagIn):
     with db() as conn:
         if not conn.execute("SELECT 1 FROM beans WHERE id = ?", (bag.bean_id,)).fetchone():
             raise HTTPException(404, "Bean not found")
-        cur = conn.execute(
-            "INSERT INTO bags(bean_id, opened_on, roast_date, created_at) VALUES (?, ?, ?, ?)",
-            (bag.bean_id, bag.opened_on.isoformat(),
-             bag.roast_date.isoformat() if bag.roast_date else None, now_iso()),
-        )
-        return bag_row(conn, cur.lastrowid)
+        return bag_row(conn, insert_bag(conn, bag.bean_id, bag.opened_on, bag.roast_date))
+
+
+@app.post("/api/bags/new-bean")
+def open_bag_new_bean(req: NewBeanBagIn):
+    """Create a bean and open its first bag in one transaction (both or neither)."""
+    with db() as conn:
+        bean_id = insert_bean(conn, req.bean)
+        return bag_row(conn, insert_bag(conn, bean_id, req.opened_on, req.roast_date))
 
 
 @app.post("/api/bags/{bag_id}/finish")
