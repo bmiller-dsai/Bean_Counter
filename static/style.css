@@ -70,7 +70,9 @@ h2:first-child { margin-top: 4px; }
 
 label { display: block; font-size: .85rem; color: var(--muted); margin-bottom: 4px; }
 .field { margin-bottom: 12px; }
-.grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+/* minmax(0, 1fr): columns stay equal even when a field (e.g. a date input) wants to be wider. */
+.grid2 { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 12px; }
+.grid2 > * { min-width: 0; }
 input, select, textarea {
   width: 100%; font: inherit; color: var(--text);
   background: var(--surface); border: 1px solid var(--border);
@@ -78,6 +80,13 @@ input, select, textarea {
 }
 input:focus, select:focus, textarea:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
 textarea { min-height: 70px; resize: vertical; }
+/* Phone date pickers have a wide built-in minimum width (iOS ignores width:100% without
+   appearance:none). min-height keeps an empty date field from collapsing on iOS. */
+input[type="date"] {
+  min-width: 0; -webkit-appearance: none; appearance: none;
+  min-height: calc(1.45em + 24px); text-align: left;
+}
+input[type="date"]::-webkit-date-and-time-value { text-align: left; }
 input.prefilled { background: var(--surface-2); }
 
 .seg { display: flex; gap: 6px; }

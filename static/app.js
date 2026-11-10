@@ -463,6 +463,7 @@ async function renderBags() {
       <div class="grow">
         <div style="font-weight:650">${esc(b.name)}</div>
         <div class="muted small">${esc(b.roaster)}${b.roaster ? " · " : ""}${esc(b.roast_level)}</div>
+        <div class="muted small">${b.upc ? `UPC ${esc(b.upc)}` : "No barcode"}</div>
         <div class="small" style="margin-top:4px">
           ${b.finished_on ? `<span class="tag">finished ${esc(b.finished_on)}</span>` : `<span class="tag open">open</span>`}
           opened ${esc(b.opened_on)} · ${b.shot_count} shot${b.shot_count === 1 ? "" : "s"}
