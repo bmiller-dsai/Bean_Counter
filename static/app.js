@@ -12,6 +12,18 @@ const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => (
 const num = (x) => (x === null || x === undefined || x === "" ? "" : String(+(+x).toFixed(2)));
 const raw = (x) => (x === null || x === undefined ? "" : String(x));
 const today = () => new Date().toLocaleDateString("en-CA"); // YYYY-MM-DD, local time
+// Whole days from a YYYY-MM-DD date to today, in local time (avoids UTC off-by-one).
+const daysSince = (ymd) => {
+  const [y, m, d] = ymd.split("-").map(Number);
+  const now = new Date();
+  return Math.round((new Date(now.getFullYear(), now.getMonth(), now.getDate()) - new Date(y, m - 1, d)) / 864e5);
+};
+// Bag freshness: 0–20 days good, 21–25 ok, 26+ no good.
+const freshTag = (ymd) => {
+  const n = daysSince(ymd);
+  const cls = n <= 20 ? "fresh-good" : n <= 25 ? "fresh-ok" : "fresh-bad";
+  return `<span class="tag ${cls}" title="Opened ${esc(ymd)}">${n} day${n === 1 ? "" : "s"} open</span>`;
+};
 const stars = (n) => "★".repeat(n) + "☆".repeat(5 - n);
 const fmtWhen = (iso) => new Date(iso).toLocaleString([], {
   month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
@@ -124,7 +136,7 @@ async function renderLog() {
         <div class="grow">
           <div class="name">${esc(bag.name)}</div>
           <div class="muted small">${esc(bag.roaster)}${bag.roaster ? " · " : ""}${esc(bag.roast_level)} ·
-            opened ${esc(bag.opened_on)} · ${bag.shot_count} shot${bag.shot_count === 1 ? "" : "s"}</div>
+            ${bag.shot_count} shot${bag.shot_count === 1 ? "" : "s"} · ${freshTag(bag.opened_on)}</div>
         </div>
         <button class="btn small" id="new-bag">+ Bag</button>
       </div>
@@ -542,7 +554,7 @@ async function renderHistory(bagId = null) {
 // ---------------------------------------------------------------- settings
 
 async function renderSettings() {
-  const s = await api("/api/settings");
+  const [s, { roast_levels: levels }] = await Promise.all([api("/api/settings"), loadState()]);
   $view.innerHTML = `
     <form class="card" id="settings">
       <h2>Grinder</h2>
@@ -568,26 +580,43 @@ async function renderSettings() {
       </div>
       <div class="field"><label for="ddose">Default dose with no history (g)</label>
         <input id="ddose" type="number" inputmode="decimal" step="any" required value="${raw(s.default_dose)}"></div>
+      <h2>Starting point by roast</h2>
+      <p class="muted small" style="margin-top:-4px">Used for new beans when you have no shots of that roast level yet.
+        Leave blank to use the defaults above.</p>
+      <div class="roast-grid">
+        <div></div><label>Dose (g)</label><label>Grind</label>
+        ${levels.map((level, i) => `
+          <label for="rd-dose-${i}">${esc(level)}</label>
+          <input id="rd-dose-${i}" type="number" inputmode="decimal" step="any" min="0"
+            placeholder="${raw(s.default_dose)}" value="${raw(s.roast_defaults[level]?.dose)}">
+          <input id="rd-grind-${i}" type="number" inputmode="decimal" step="any" aria-label="${esc(level)} grind"
+            placeholder="${raw(s.default_grind) || "—"}" value="${raw(s.roast_defaults[level]?.grind)}">`).join("")}
+      </div>
       <button class="btn primary block" type="submit">Save settings</button>
     </form>
     <p class="muted small">Recommendations: a shot rated 4+ is repeated. Otherwise sour or fast shots go one step finer,
       bitter or slow shots go one step coarser (taste wins over time), and a half step is used if a full step would
-      land on a setting that already went the other way.</p>
+      land on a setting that already went the other way. A new bean starts from your last bag of it, then your best
+      recent shot of the same roast level, then the roast starting point above.</p>
   `;
   const finer = document.getElementById("finer");
   segmented(finer);
   document.getElementById("settings").onsubmit = async (e) => {
     e.preventDefault();
     const v = (id) => document.getElementById(id).value;
+    const optNum = (id) => (v(id) === "" ? null : +v(id));
     const btn = e.target.querySelector('button[type="submit"]');
     btn.disabled = true;
     try {
       await api("/api/settings", { method: "PUT", json: {
         lower_is_finer: segValue(finer) === "1",
         grind_step: +v("step"),
-        default_grind: v("dgrind") === "" ? null : +v("dgrind"),
+        default_grind: optNum("dgrind"),
         time_min: +v("tmin"), time_max: +v("tmax"),
         default_dose: +v("ddose"),
+        roast_defaults: Object.fromEntries(levels.map((level, i) => [level, {
+          dose: optNum(`rd-dose-${i}`), grind: optNum(`rd-grind-${i}`),
+        }])),
       } });
       toast("Settings saved");
     } catch (err) { toast(err.message, true); }

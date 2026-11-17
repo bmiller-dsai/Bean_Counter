@@ -36,6 +36,11 @@ DEFAULT_SETTINGS = {
     "time_min": "25",        # seconds; faster than this -> go finer
     "time_max": "35",        # seconds; slower than this -> go coarser
 }
+# Optional per-roast starting points for a bean with no usable history, stored as
+# "roast_dose:<level>" / "roast_grind:<level>". Blank = fall back to the global default.
+for _level in ROAST_LEVELS:
+    DEFAULT_SETTINGS[f"roast_dose:{_level}"] = ""
+    DEFAULT_SETTINGS[f"roast_grind:{_level}"] = ""
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS settings (
@@ -112,6 +117,10 @@ def normalize_upc(raw: str) -> str:
     return digits
 
 
+def _opt_float(v: Optional[str]) -> Optional[float]:
+    return float(v) if v not in ("", None) else None
+
+
 def get_settings(conn: sqlite3.Connection) -> dict:
     rows = conn.execute("SELECT key, value FROM settings").fetchall()
     s = {**DEFAULT_SETTINGS, **{r["key"]: r["value"] for r in rows}}
@@ -119,9 +128,14 @@ def get_settings(conn: sqlite3.Connection) -> dict:
         "lower_is_finer": s["lower_is_finer"] == "1",
         "grind_step": float(s["grind_step"] or 1),
         "default_dose": float(s["default_dose"] or 18),
-        "default_grind": float(s["default_grind"]) if s["default_grind"] not in ("", None) else None,
+        "default_grind": _opt_float(s["default_grind"]),
         "time_min": float(s["time_min"] or 25),
         "time_max": float(s["time_max"] or 35),
+        "roast_defaults": {
+            level: {"dose": _opt_float(s[f"roast_dose:{level}"]),
+                    "grind": _opt_float(s[f"roast_grind:{level}"])}
+            for level in ROAST_LEVELS
+        },
     }
 
 
@@ -242,10 +256,21 @@ def recommend(conn: sqlite3.Connection, bag_id: int) -> dict:
                 "reason": (f"New bean — starting from your best recent {bag['roast_level'].lower()} "
                            f"roast shot ({top['bean_name']}, {top['rating']}/5).")}
 
-    # 4. No history at all.
-    return {"dose": settings["default_dose"], "grind": settings["default_grind"], "source": "default",
-            "reason": "No history yet — starting from the default dose."
-                      + ("" if settings["default_grind"] is not None else " Pick a grind and log the result.")}
+    # 4. No history for this roast level: per-roast starting point, else the global default.
+    level = bag["roast_level"]
+    roast = settings["roast_defaults"].get(level, {})
+    dose, grind = roast.get("dose"), roast.get("grind")
+    used_roast = dose is not None or grind is not None
+    if dose is None:
+        dose = settings["default_dose"]
+    if grind is None:
+        grind = settings["default_grind"]
+    reason = (f"No history yet — starting from your {level.lower()} roast defaults."
+              if used_roast else "No history yet — starting from the default dose.")
+    if grind is None:
+        reason += " Pick a grind and log the result."
+    return {"dose": dose, "grind": grind, "source": "roast_default" if used_roast else "default",
+            "reason": reason}
 
 
 # ------------------------------------------------------------------------ models
@@ -289,13 +314,20 @@ class ShotIn(BaseModel):
     notes: str = ""
 
 
+class RoastDefaultIn(BaseModel):
+    dose: Optional[float] = Field(default=None, gt=0, lt=100)
+    grind: Optional[float] = None
+
+
 class SettingsIn(BaseModel):
     lower_is_finer: bool
     grind_step: float = Field(gt=0)
-    default_dose: float = Field(gt=0)
+    default_dose: float = Field(gt=0, lt=100)
     default_grind: Optional[float] = None
     time_min: float = Field(gt=0)
     time_max: float = Field(gt=0)
+    # Levels left out keep their stored values.
+    roast_defaults: dict[RoastLevel, RoastDefaultIn] = {}
 
 
 # --------------------------------------------------------------------------- app
@@ -495,6 +527,9 @@ def write_settings(s: SettingsIn):
         "time_min": _fmt(s.time_min),
         "time_max": _fmt(s.time_max),
     }
+    for level, rd in s.roast_defaults.items():
+        values[f"roast_dose:{level}"] = "" if rd.dose is None else _fmt(rd.dose)
+        values[f"roast_grind:{level}"] = "" if rd.grind is None else _fmt(rd.grind)
     with db() as conn:
         for k, v in values.items():
             conn.execute("INSERT OR REPLACE INTO settings(key, value) VALUES (?, ?)", (k, v))
