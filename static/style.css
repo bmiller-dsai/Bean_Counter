@@ -174,3 +174,10 @@ input.prefilled { background: var(--surface-2); }
 
 details summary { cursor: pointer; color: var(--muted); font-size: .9rem; margin-bottom: 10px; }
 hr { border: 0; border-top: 1px solid var(--border); margin: 16px 0; }
+
+.rec-manual { margin-bottom: 4px; }
+.extract {
+  padding: 11px 12px; border: 1px dashed var(--border); border-radius: 10px;
+  font-variant-numeric: tabular-nums;
+}
+.extract.out { color: var(--bad); border-color: var(--bad); }

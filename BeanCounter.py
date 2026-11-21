@@ -35,12 +35,28 @@ DEFAULT_SETTINGS = {
     "default_grind": "",     # optional starting grind for a brand-new setup
     "time_min": "25",        # seconds; faster than this -> go finer
     "time_max": "35",        # seconds; slower than this -> go coarser
+    # Advanced (manual) mode: hold the button to pre-infuse, release for full pressure,
+    # press again to stop at the target yield. Time is the grind signal; taste moves the ratio.
+    "advanced_mode": "0",
+    "extract_min": "25",     # seconds after pre-infusion ends; faster -> go finer
+    "extract_max": "32",     # seconds after pre-infusion ends; slower -> go coarser
+    "ratio_step": "0.25",    # how far one sour/bitter shot moves the brew ratio
 }
-# Optional per-roast starting points for a bean with no usable history, stored as
-# "roast_dose:<level>" / "roast_grind:<level>". Blank = fall back to the global default.
+# Built-in manual-mode starting points by roast: brew ratio (yield / dose) and pre-infusion seconds.
+ROAST_MANUAL_DEFAULTS = {
+    "Light":       {"ratio": 2.5,  "preinfusion": 8},
+    "Medium":      {"ratio": 2.0,  "preinfusion": 6},
+    "Medium-Dark": {"ratio": 1.8,  "preinfusion": 5},
+    "Dark":        {"ratio": 1.75, "preinfusion": 4},
+}
+RATIO_MIN, RATIO_MAX = 1.0, 4.0
+# Optional per-roast starting points, stored as "roast_<field>:<level>".
+# Blank dose/grind = fall back to the global default; blank ratio/pre-infusion = the built-in value above.
 for _level in ROAST_LEVELS:
     DEFAULT_SETTINGS[f"roast_dose:{_level}"] = ""
     DEFAULT_SETTINGS[f"roast_grind:{_level}"] = ""
+    DEFAULT_SETTINGS[f"roast_ratio:{_level}"] = ""
+    DEFAULT_SETTINGS[f"roast_preinfusion:{_level}"] = ""
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS settings (
@@ -74,6 +90,7 @@ CREATE TABLE IF NOT EXISTS shots (
     yield_g    REAL NOT NULL,
     time_s     REAL NOT NULL,
     grind      REAL NOT NULL,
+    preinfusion_s REAL,  -- NULL = basic shot (machine's own pre-infusion); set = manual shot
     rating     INTEGER NOT NULL CHECK (rating BETWEEN 1 AND 5),
     taste      TEXT,
     notes      TEXT NOT NULL DEFAULT ''
@@ -89,6 +106,10 @@ def init_db() -> None:
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     with db() as conn:
         conn.executescript(SCHEMA)
+        # Migration: databases created before advanced mode lack this column.
+        cols = {r["name"] for r in conn.execute("PRAGMA table_info(shots)")}
+        if "preinfusion_s" not in cols:
+            conn.execute("ALTER TABLE shots ADD COLUMN preinfusion_s REAL")
         for k, v in DEFAULT_SETTINGS.items():
             conn.execute("INSERT OR IGNORE INTO settings(key, value) VALUES (?, ?)", (k, v))
 
@@ -131,12 +152,30 @@ def get_settings(conn: sqlite3.Connection) -> dict:
         "default_grind": _opt_float(s["default_grind"]),
         "time_min": float(s["time_min"] or 25),
         "time_max": float(s["time_max"] or 35),
+        "advanced_mode": s["advanced_mode"] == "1",
+        "extract_min": float(s["extract_min"] or 25),
+        "extract_max": float(s["extract_max"] or 32),
+        "ratio_step": float(s["ratio_step"] or 0.25),
         "roast_defaults": {
             level: {"dose": _opt_float(s[f"roast_dose:{level}"]),
-                    "grind": _opt_float(s[f"roast_grind:{level}"])}
+                    "grind": _opt_float(s[f"roast_grind:{level}"]),
+                    # Stored overrides (None = use the built-in value).
+                    "ratio": _opt_float(s[f"roast_ratio:{level}"]),
+                    "preinfusion": _opt_float(s[f"roast_preinfusion:{level}"])}
             for level in ROAST_LEVELS
         },
+        "roast_manual_builtin": ROAST_MANUAL_DEFAULTS,
     }
+
+
+def roast_manual(settings: dict, level: str) -> tuple[float, float]:
+    """Effective (ratio, pre-infusion seconds) for a roast level."""
+    stored = settings["roast_defaults"].get(level, {})
+    builtin = ROAST_MANUAL_DEFAULTS.get(level, ROAST_MANUAL_DEFAULTS["Medium"])
+    ratio = stored.get("ratio")
+    pre = stored.get("preinfusion")
+    return (builtin["ratio"] if ratio is None else ratio,
+            builtin["preinfusion"] if pre is None else pre)
 
 
 BAG_SELECT = """
@@ -161,41 +200,80 @@ def _fmt(x: float) -> str:
     return f"{x:g}"
 
 
-def shot_direction(shot: dict, settings: dict) -> Optional[str]:
+def is_manual(shot) -> bool:
+    return shot["preinfusion_s"] is not None
+
+
+def extraction_time(shot) -> float:
+    """Seconds at full pressure: total time minus any manual pre-infusion."""
+    return shot["time_s"] - (shot["preinfusion_s"] or 0)
+
+
+def taste_moves_ratio(shot, settings: dict) -> bool:
+    """In advanced mode, taste on a manual shot adjusts the ratio, not the grind."""
+    return settings["advanced_mode"] and is_manual(shot)
+
+
+def shot_ratio(shot) -> float:
+    return round(shot["yield_g"] / shot["dose"], 2)
+
+
+def shot_direction(shot, settings: dict) -> Optional[str]:
     """Which way the grind should move after this shot: 'finer', 'coarser' or None.
 
-    Taste wins over time when both are present and disagree.
+    Manual shots are judged on extraction time against the extraction window; basic shots on
+    total time against the time window. Taste wins over time, except on a manual shot in
+    advanced mode, where taste goes to the ratio instead (one knob per problem).
     """
-    if shot["taste"] == "Sour":
+    if not taste_moves_ratio(shot, settings):
+        if shot["taste"] == "Sour":
+            return "finer"
+        if shot["taste"] == "Bitter":
+            return "coarser"
+    if is_manual(shot):
+        t, lo, hi = extraction_time(shot), settings["extract_min"], settings["extract_max"]
+    else:
+        t, lo, hi = shot["time_s"], settings["time_min"], settings["time_max"]
+    if t < lo:
         return "finer"
-    if shot["taste"] == "Bitter":
-        return "coarser"
-    if shot["time_s"] < settings["time_min"]:
-        return "finer"
-    if shot["time_s"] > settings["time_max"]:
+    if t > hi:
         return "coarser"
     return None
 
 
-def recommend(conn: sqlite3.Connection, bag_id: int) -> dict:
-    settings = get_settings(conn)
-    bag = bag_row(conn, bag_id)
+def _recommend_base(conn: sqlite3.Connection, bag: dict, settings: dict) -> dict:
+    """Dose and grind (plus a ratio when history supplies one from a manual shot)."""
+    bag_id = bag["id"]
     shots = [dict(r) for r in conn.execute(
         "SELECT * FROM shots WHERE bag_id = ? ORDER BY created_at, id", (bag_id,)
     ).fetchall()]
+    # Ratio and pre-infusion are only learned from manual shots; basic shots share grind only.
+    hist_ratio = lambda s: shot_ratio(s) if is_manual(s) else None  # noqa: E731
 
     # 1. This bag has history: adjust from the last shot.
     if shots:
         last = shots[-1]
+        base = {"dose": last["dose"], "grind": last["grind"], "ratio": hist_ratio(last), "source": "this_bag"}
         if last["rating"] >= 4:
-            return {"dose": last["dose"], "grind": last["grind"], "source": "this_bag",
-                    "reason": f"Last shot rated {last['rating']}/5 — repeat it."}
+            return {**base, "reason": f"Last shot rated {last['rating']}/5 — repeat it."}
 
         direction = shot_direction(last, settings)
         if direction is None:
-            return {"dose": last["dose"], "grind": last["grind"], "source": "this_bag",
-                    "reason": (f"Last shot rated {last['rating']}/5 but time was in range and no taste "
-                               "was given. Keeping grind; try noting Sour/Bitter next time.")}
+            if taste_moves_ratio(last, settings) and last["taste"] in ("Sour", "Bitter"):
+                longer = last["taste"] == "Sour"
+                old = shot_ratio(last)
+                new = round(old + (1 if longer else -1) * settings["ratio_step"], 2)
+                new = min(RATIO_MAX, max(RATIO_MIN, new))
+                if new == old:
+                    return {**base, "reason": (f"Last shot was {last['taste'].lower()} with time in range, "
+                                               f"but the ratio is already at its limit (1:{_fmt(old)}).")}
+                return {**base, "ratio": new,
+                        "reason": (f"Last shot was {last['taste'].lower()} with extraction time in range — "
+                                   f"keep the grind and pull {'longer' if longer else 'shorter'}: "
+                                   f"1:{_fmt(old)} → 1:{_fmt(new)}.")}
+            what = "extraction time" if is_manual(last) else "time"
+            return {**base, "reason": (f"Last shot rated {last['rating']}/5 but {what} was in range and no taste "
+                                       "was given. Keeping grind; try noting Sour/Bitter next time.")}
 
         step = settings["grind_step"]
         finer_sign = -1 if settings["lower_is_finer"] else 1
@@ -211,11 +289,16 @@ def recommend(conn: sqlite3.Connection, bag_id: int) -> dict:
         if bounced:
             candidate = round(last["grind"] + sign * step / 2, 4)
 
-        why = last["taste"].lower() if last["taste"] in ("Sour", "Bitter") else f"{_fmt(last['time_s'])}s"
+        if last["taste"] in ("Sour", "Bitter") and not taste_moves_ratio(last, settings):
+            why = last["taste"].lower()
+        elif is_manual(last):
+            why = f"{_fmt(extraction_time(last))}s at full pressure"
+        else:
+            why = f"{_fmt(last['time_s'])}s"
         reason = f"Last shot was {why} — go {'half a step' if bounced else 'one step'} {direction}"
         if bounced:
             reason += f" ({_fmt(round(last['grind'] + sign * step, 4))} already went the other way)"
-        return {"dose": last["dose"], "grind": candidate, "source": "this_bag", "reason": reason + "."}
+        return {**base, "grind": candidate, "reason": reason + "."}
 
     # 2. New bag of a bean we've had before: best shot from the first 7 days of the previous bag.
     #    "Previous" = opened before this one (same day: entered earlier), never a later bag.
@@ -238,7 +321,8 @@ def recommend(conn: sqlite3.Connection, bag_id: int) -> dict:
             (prev_bag["id"], cutoff),
         ).fetchone()
         if best:
-            return {"dose": best["dose"], "grind": best["grind"], "source": "previous_bag",
+            return {"dose": best["dose"], "grind": best["grind"], "ratio": hist_ratio(best),
+                    "source": "previous_bag",
                     "reason": (f"New bag — best early shot from your last bag of this bean "
                                f"({best['rating']}/5, opened {prev_bag['opened_on']}).")}
 
@@ -252,7 +336,7 @@ def recommend(conn: sqlite3.Connection, bag_id: int) -> dict:
     ).fetchall()
     if best:
         top = max(best, key=lambda r: (r["rating"], r["created_at"]))
-        return {"dose": top["dose"], "grind": top["grind"], "source": "same_roast",
+        return {"dose": top["dose"], "grind": top["grind"], "ratio": hist_ratio(top), "source": "same_roast",
                 "reason": (f"New bean — starting from your best recent {bag['roast_level'].lower()} "
                            f"roast shot ({top['bean_name']}, {top['rating']}/5).")}
 
@@ -269,8 +353,27 @@ def recommend(conn: sqlite3.Connection, bag_id: int) -> dict:
               if used_roast else "No history yet — starting from the default dose.")
     if grind is None:
         reason += " Pick a grind and log the result."
-    return {"dose": dose, "grind": grind, "source": "roast_default" if used_roast else "default",
-            "reason": reason}
+    return {"dose": dose, "grind": grind, "ratio": None,
+            "source": "roast_default" if used_roast else "default", "reason": reason}
+
+
+def recommend(conn: sqlite3.Connection, bag_id: int) -> dict:
+    settings = get_settings(conn)
+    bag = bag_row(conn, bag_id)
+    rec = _recommend_base(conn, bag, settings)
+    rec["advanced"] = settings["advanced_mode"]
+    if not settings["advanced_mode"]:
+        rec.update(ratio=None, yield_g=None, preinfusion_s=None)
+        return rec
+    # Advanced mode: stop at a target weight. Pre-infusion is the fixed per-roast setting;
+    # the ratio comes from history (manual shots only), else the roast default.
+    default_ratio, pre = roast_manual(settings, bag["roast_level"])
+    if rec["ratio"] is None:
+        rec["ratio"] = default_ratio
+    rec["yield_g"] = round(rec["dose"] * rec["ratio"], 1)
+    rec["preinfusion_s"] = pre
+    rec["extract_min"], rec["extract_max"] = settings["extract_min"], settings["extract_max"]
+    return rec
 
 
 # ------------------------------------------------------------------------ models
@@ -309,6 +412,7 @@ class ShotIn(BaseModel):
     yield_g: float = Field(gt=0, lt=200)
     time_s: float = Field(gt=0, lt=300)
     grind: float
+    preinfusion_s: Optional[float] = Field(default=None, ge=0, lt=120)  # set = manual shot
     rating: int = Field(ge=1, le=5)
     taste: Optional[Taste] = None
     notes: str = ""
@@ -317,6 +421,8 @@ class ShotIn(BaseModel):
 class RoastDefaultIn(BaseModel):
     dose: Optional[float] = Field(default=None, gt=0, lt=100)
     grind: Optional[float] = None
+    ratio: Optional[float] = Field(default=None, ge=RATIO_MIN, le=RATIO_MAX)
+    preinfusion: Optional[float] = Field(default=None, ge=0, lt=60)
 
 
 class SettingsIn(BaseModel):
@@ -326,6 +432,10 @@ class SettingsIn(BaseModel):
     default_grind: Optional[float] = None
     time_min: float = Field(gt=0)
     time_max: float = Field(gt=0)
+    advanced_mode: bool = False
+    extract_min: float = Field(default=25, gt=0)
+    extract_max: float = Field(default=32, gt=0)
+    ratio_step: float = Field(default=0.25, gt=0, le=1)
     # Levels left out keep their stored values.
     roast_defaults: dict[RoastLevel, RoastDefaultIn] = {}
 
@@ -490,11 +600,14 @@ def create_shot(shot: ShotIn):
         bag = bag_row(conn, shot.bag_id)
         if bag["finished_on"]:
             raise HTTPException(400, "That bag is finished — reopen it first")
+        if shot.preinfusion_s is not None and shot.preinfusion_s >= shot.time_s:
+            raise HTTPException(400, "Pre-infusion must be shorter than the total shot time")
         cur = conn.execute(
-            """INSERT INTO shots(bag_id, created_at, dose, yield_g, time_s, grind, rating, taste, notes)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            """INSERT INTO shots(bag_id, created_at, dose, yield_g, time_s, grind, preinfusion_s,
+                                  rating, taste, notes)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (shot.bag_id, now_iso(), shot.dose, shot.yield_g, shot.time_s, shot.grind,
-             shot.rating, shot.taste, shot.notes.strip()),
+             shot.preinfusion_s, shot.rating, shot.taste, shot.notes.strip()),
         )
         return {"shot": dict(conn.execute("SELECT * FROM shots WHERE id = ?", (cur.lastrowid,)).fetchone()),
                 "next": recommend(conn, shot.bag_id)}
@@ -519,6 +632,8 @@ def read_settings():
 def write_settings(s: SettingsIn):
     if s.time_min >= s.time_max:
         raise HTTPException(400, "Minimum time must be less than maximum time")
+    if s.extract_min >= s.extract_max:
+        raise HTTPException(400, "Minimum extraction time must be less than maximum")
     values = {
         "lower_is_finer": "1" if s.lower_is_finer else "0",
         "grind_step": _fmt(s.grind_step),
@@ -526,10 +641,16 @@ def write_settings(s: SettingsIn):
         "default_grind": "" if s.default_grind is None else _fmt(s.default_grind),
         "time_min": _fmt(s.time_min),
         "time_max": _fmt(s.time_max),
+        "advanced_mode": "1" if s.advanced_mode else "0",
+        "extract_min": _fmt(s.extract_min),
+        "extract_max": _fmt(s.extract_max),
+        "ratio_step": _fmt(s.ratio_step),
     }
     for level, rd in s.roast_defaults.items():
         values[f"roast_dose:{level}"] = "" if rd.dose is None else _fmt(rd.dose)
         values[f"roast_grind:{level}"] = "" if rd.grind is None else _fmt(rd.grind)
+        values[f"roast_ratio:{level}"] = "" if rd.ratio is None else _fmt(rd.ratio)
+        values[f"roast_preinfusion:{level}"] = "" if rd.preinfusion is None else _fmt(rd.preinfusion)
     with db() as conn:
         for k, v in values.items():
             conn.execute("INSERT OR REPLACE INTO settings(key, value) VALUES (?, ?)", (k, v))

@@ -125,6 +125,7 @@ async function renderLog() {
   if (!bags.some((b) => b.id === bagId)) bagId = bags[0].id;
   const bag = bags.find((b) => b.id === bagId);
   const rec = await api(`/api/bags/${bagId}/recommendation`);
+  const adv = rec.advanced;
 
   $view.innerHTML = `
     ${bags.length > 1 ? `<div class="chips">${bags.map((b) => `
@@ -146,8 +147,12 @@ async function renderLog() {
       <div class="label">Recommended next shot</div>
       <div class="vals">
         <div>${num(rec.dose)}<small>g in</small></div>
+        ${adv ? `<div>${num(rec.yield_g)}<small>g out</small></div>` : ""}
         <div>${rec.grind === null ? "—" : raw(rec.grind)}<small>grind</small></div>
       </div>
+      ${adv ? `<div class="small rec-manual">Hold ${num(rec.preinfusion_s)}s pre-infusion · stop at
+        ${num(rec.yield_g)}g (1:${num(rec.ratio)}) · aim for ${num(rec.extract_min)}–${num(rec.extract_max)}s
+        after release</div>` : ""}
       <div class="small">${esc(rec.reason)}</div>
     </div>
 
@@ -165,15 +170,27 @@ async function renderLog() {
       <div class="grid2">
         <div class="field">
           <label for="yield">Yield (g)</label>
-          <input id="yield" type="number" inputmode="decimal" step="0.1" required>
+          <input id="yield" type="number" inputmode="decimal" step="0.1" required
+            ${adv ? `placeholder="target ${num(rec.yield_g)}"` : ""}>
         </div>
         <div class="field">
-          <label for="time">Time (s)</label>
+          <label for="time">${adv ? "Total time (s)" : "Time (s)"}</label>
           <div class="timer" id="timer-wrap">
             <input id="time" type="number" inputmode="decimal" step="0.1" required>
           </div>
         </div>
       </div>
+      ${adv ? `
+      <div class="grid2">
+        <div class="field">
+          <label for="pre">Pre-infusion (s) <span class="muted">(blank = auto)</span></label>
+          <input id="pre" class="prefilled" type="number" inputmode="decimal" step="0.1" min="0" value="${raw(rec.preinfusion_s)}">
+        </div>
+        <div class="field">
+          <label>At full pressure</label>
+          <div class="extract" id="extract">—</div>
+        </div>
+      </div>` : ""}
       <div class="row" style="margin:-4px 0 12px">
         <div class="ratio grow" id="ratio" style="margin:0"></div>
         <button class="btn small" type="button" id="timer-btn">⏱ Start timer</button>
@@ -216,26 +233,47 @@ async function renderLog() {
     f("ratio").textContent = d > 0 && y > 0 ? `Ratio 1:${(y / d).toFixed(2)}` : "";
   };
   ["dose", "yield"].forEach((id) => f(id).addEventListener("input", updateRatio));
+  const updateExtract = () => {
+    if (!adv) return;
+    const t = f("time").value, p = f("pre").value;
+    const ok = t !== "" && p !== "" && +t > +p;
+    f("extract").textContent = ok ? `${(+t - +p).toFixed(1)}s` : "—";
+    f("extract").classList.toggle("out", ok &&
+      (+t - +p < rec.extract_min || +t - +p > rec.extract_max));
+  };
+  if (adv) ["time", "pre"].forEach((id) => f(id).addEventListener("input", updateExtract));
 
-  // Simple stopwatch that fills in the time field.
-  let t0 = null;
+  // Stopwatch that fills in the time field. In advanced mode it mirrors the machine:
+  // tap when you press and hold, tap again when you release (ends pre-infusion), tap to stop.
+  let t0 = null, released = !adv;
+  const elapsed = () => ((performance.now() - t0) / 1000).toFixed(1);
   const stopTimer = () => {
     stopShotTimer();
-    f("time").value = ((performance.now() - t0) / 1000).toFixed(1);
+    f("time").value = elapsed();
+    if (!released) f("pre").value = ""; // stopped without a release: no manual pre-infusion recorded
     t0 = null;
     f("timer-wrap").classList.remove("running");
     f("timer-btn").textContent = "⏱ Restart";
+    updateExtract();
   };
   f("timer-btn").onclick = () => {
+    if (t0 !== null && !released) {
+      f("pre").value = elapsed();
+      released = true;
+      f("timer-btn").textContent = "■ Stop";
+      return;
+    }
     if (t0 !== null) { stopTimer(); return; }
     stopShotTimer();
     t0 = performance.now();
+    released = !adv;
     f("timer-wrap").classList.add("running");
-    f("timer-btn").textContent = "■ Stop";
+    f("timer-btn").textContent = adv ? "▶ Released" : "■ Stop";
     shotTimer = setInterval(() => {
       const el = document.getElementById("time");
       if (!el) { stopShotTimer(); return; }
-      el.value = ((performance.now() - t0) / 1000).toFixed(1);
+      el.value = elapsed();
+      updateExtract();
     }, 100);
   };
 
@@ -255,13 +293,14 @@ async function renderLog() {
         grind: +f("grind").value,
         yield_g: +f("yield").value,
         time_s: +f("time").value,
+        preinfusion_s: adv && f("pre").value !== "" ? +f("pre").value : null,
         rating: +rating,
         taste: segValue(f("taste")),
         notes: f("notes").value,
       } });
       store.set("bagId", bagId);
       const n = res.next;
-      toast(`Saved. Next: ${num(n.dose)}g at grind ${n.grind === null ? "—" : raw(n.grind)}`);
+      toast(`Saved. Next: ${num(n.dose)}g${n.advanced ? ` → ${num(n.yield_g)}g` : ""} at grind ${n.grind === null ? "—" : raw(n.grind)}`);
       renderLog();
     } catch (err) {
       toast(err.message, true);
@@ -535,6 +574,7 @@ async function renderHistory(bagId = null) {
           </div>
           <div class="small" style="margin-top:2px">
             Grind ${raw(s.grind)} · 1:${(s.yield_g / s.dose).toFixed(2)}
+            ${s.preinfusion_s !== null ? ` · ${num(s.preinfusion_s)}s pre-inf · ${num(s.time_s - s.preinfusion_s)}s full` : ""}
             ${s.taste ? `<span class="tag ${esc(s.taste)}">${esc(s.taste)}</span>` : ""}
           </div>
           <div class="muted small">${bagId ? "" : esc(s.bean_name) + " · "}${fmtWhen(s.created_at)}</div>
@@ -580,6 +620,37 @@ async function renderSettings() {
       </div>
       <div class="field"><label for="ddose">Default dose with no history (g)</label>
         <input id="ddose" type="number" inputmode="decimal" step="any" required value="${raw(s.default_dose)}"></div>
+      <h2>Advanced mode</h2>
+      <p class="muted small" style="margin-top:-4px">Manual brewing: hold the button to pre-infuse, release for full
+        pressure, press again at the target yield. Adds target yield and pre-infusion to recommendations.</p>
+      <div class="field">
+        <div class="seg" id="adv">
+          <button data-v="0" class="${s.advanced_mode ? "" : "on"}">Off</button>
+          <button data-v="1" class="${s.advanced_mode ? "on" : ""}">On</button>
+        </div>
+      </div>
+      <div id="adv-fields" ${s.advanced_mode ? "" : "hidden"}>
+        <div class="grid2">
+          <div class="field"><label for="emin">Too fast under (s)</label>
+            <input id="emin" type="number" inputmode="decimal" step="any" required value="${raw(s.extract_min)}"></div>
+          <div class="field"><label for="emax">Too slow over (s)</label>
+            <input id="emax" type="number" inputmode="decimal" step="any" required value="${raw(s.extract_max)}"></div>
+        </div>
+        <p class="muted small" style="margin-top:-6px">Measured after pre-infusion ends.</p>
+        <div class="field"><label for="rstep">Ratio change per sour/bitter shot</label>
+          <input id="rstep" type="number" inputmode="decimal" step="any" min="0" required value="${raw(s.ratio_step)}"></div>
+        <div class="roast-grid">
+          <div></div><label>Ratio 1:</label><label>Pre-inf (s)</label>
+          ${levels.map((level, i) => `
+            <label for="rd-ratio-${i}">${esc(level)}</label>
+            <input id="rd-ratio-${i}" type="number" inputmode="decimal" step="any" min="1" max="4"
+              placeholder="${raw(s.roast_manual_builtin[level]?.ratio)}" value="${raw(s.roast_defaults[level]?.ratio)}">
+            <input id="rd-pre-${i}" type="number" inputmode="decimal" step="any" min="0" aria-label="${esc(level)} pre-infusion"
+              placeholder="${raw(s.roast_manual_builtin[level]?.preinfusion)}" value="${raw(s.roast_defaults[level]?.preinfusion)}">`).join("")}
+        </div>
+        <p class="muted small" style="margin-top:-6px">Blank uses the value shown. Ratio and pre-infusion are only
+          learned from manual shots.</p>
+      </div>
       <h2>Starting point by roast</h2>
       <p class="muted small" style="margin-top:-4px">Used for new beans when you have no shots of that roast level yet.
         Leave blank to use the defaults above.</p>
@@ -596,11 +667,14 @@ async function renderSettings() {
     </form>
     <p class="muted small">Recommendations: a shot rated 4+ is repeated. Otherwise sour or fast shots go one step finer,
       bitter or slow shots go one step coarser (taste wins over time), and a half step is used if a full step would
-      land on a setting that already went the other way. A new bean starts from your last bag of it, then your best
+      land on a setting that already went the other way. In advanced mode, manual shots are judged on time after
+      pre-infusion: out of range moves the grind, in range but sour/bitter lengthens/shortens the ratio. A new bean starts from your last bag of it, then your best
       recent shot of the same roast level, then the roast starting point above.</p>
   `;
   const finer = document.getElementById("finer");
   segmented(finer);
+  const advSeg = document.getElementById("adv");
+  segmented(advSeg, (v) => { document.getElementById("adv-fields").hidden = v !== "1"; });
   document.getElementById("settings").onsubmit = async (e) => {
     e.preventDefault();
     const v = (id) => document.getElementById(id).value;
@@ -614,8 +688,12 @@ async function renderSettings() {
         default_grind: optNum("dgrind"),
         time_min: +v("tmin"), time_max: +v("tmax"),
         default_dose: +v("ddose"),
+        advanced_mode: segValue(advSeg) === "1",
+        extract_min: +v("emin"), extract_max: +v("emax"),
+        ratio_step: +v("rstep"),
         roast_defaults: Object.fromEntries(levels.map((level, i) => [level, {
           dose: optNum(`rd-dose-${i}`), grind: optNum(`rd-grind-${i}`),
+          ratio: optNum(`rd-ratio-${i}`), preinfusion: optNum(`rd-pre-${i}`),
         }])),
       } });
       toast("Settings saved");
