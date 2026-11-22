@@ -31,8 +31,10 @@ body {
   background: var(--bg);
   padding: calc(10px + env(safe-area-inset-top)) 16px 8px;
   border-bottom: 1px solid var(--border);
+  display: flex; align-items: baseline; justify-content: space-between; gap: 12px;
 }
 .topbar h1 { margin: 0; font-size: 1.15rem; letter-spacing: .02em; }
+.topbar .version { color: var(--muted); font-size: .8rem; font-variant-numeric: tabular-nums; }
 
 main { max-width: 560px; margin: 0 auto; padding: 16px; }
 

@@ -21,6 +21,8 @@ from fastapi.responses import FileResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+APP_VERSION = "1.0.0"
+
 BASE_DIR = Path(__file__).resolve().parent
 DB_PATH = Path(os.environ.get("BEANCOUNTER_DB", BASE_DIR / "data" / "beancounter.db"))
 STATIC_DIR = BASE_DIR / "static"
@@ -448,7 +450,7 @@ async def lifespan(_app: FastAPI):
     yield
 
 
-app = FastAPI(title="Bean Counter", lifespan=lifespan)
+app = FastAPI(title="Bean Counter", version=APP_VERSION, lifespan=lifespan)
 
 
 @app.get("/api/state")
@@ -458,7 +460,8 @@ def state():
             BAG_SELECT + " WHERE b.finished_on IS NULL ORDER BY COALESCE(last_shot_at, b.created_at) DESC"
         ).fetchall()]
         return {"open_bags": open_bags, "settings": get_settings(conn),
-                "roast_levels": ROAST_LEVELS, "tastes": TASTES}
+                "roast_levels": ROAST_LEVELS, "tastes": TASTES,
+                "version": APP_VERSION}
 
 
 @app.get("/api/beans/by-upc/{upc}")

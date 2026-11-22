@@ -79,6 +79,7 @@ const segValue = (el) => el.querySelector("button.on")?.dataset.v ?? null;
 
 async function loadState() {
   app.state = await api("/api/state");
+  document.getElementById("app-version").textContent = app.state.version ? `v${app.state.version}` : "";
   return app.state;
 }
 
@@ -466,7 +467,7 @@ function showBeanForm(upc) {
   const next = document.getElementById("next");
   next.innerHTML = `
     <form class="card" id="bean-form" autocomplete="off">
-      <p class="small" style="margin-top:0">${upc ? `New barcode <b>${esc(upc)}</b> — tell me about these beans.` : "New beans (no barcode)."}</p>
+      <p class="small" style="margin-top:0">${upc ? `New barcode <b>${esc(upc)}</b>` : "New beans (no barcode)."}</p>
       <div class="field"><label for="b-name">Name</label><input id="b-name" required></div>
       <div class="field"><label for="b-roaster">Roaster</label><input id="b-roaster"></div>
       <div class="field">
